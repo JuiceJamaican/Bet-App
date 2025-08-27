@@ -1,0 +1,207 @@
+import streamlit as st
+import requests
+import pandas as pd
+import sqlite3
+import time
+from datetime import datetime
+import scipy.stats as stats
+from pulp import LpMaximize, LpProblem, LpVariable, lpSum, value
+import threading
+import matplotlib.pyplot as plt
+
+# API Keys (replace with yours)
+ODDS_API_KEY = 'your_odds_api_key'  # Optional backup
+SPORTS_DATA_IO_KEY = 'your_sportsdataio_key'
+CFB_DATA_KEY = 'your_cfb_key'  # Optional
+
+# Database setup
+conn = sqlite3.connect('bets.db')
+c = conn.cursor()
+c.execute('''CREATE TABLE IF NOT EXISTS bets_tracker (id INTEGER PRIMARY KEY, bet_text TEXT, hit_miss TEXT)''')
+c.execute('''CREATE TABLE IF NOT EXISTS favorites (id INTEGER PRIMARY KEY, bet_text TEXT, sport TEXT, stat TEXT, line FLOAT, suggestion TEXT, category TEXT)''')
+conn.commit()
+
+# Session state for data
+if 'bets_data' not in st.session_state:
+    st.session_state.bets_data = {}  # {category: df}
+if 'favorites' not in st.session_state:
+    st.session_state.favorites = []
+if 'target' not in st.session_state:
+    st.session_state.target = 0.0
+if 'progress' not in st.session_state:
+    st.session_state.progress = 0.0
+if 'last_update' not in st.session_state:
+    st.session_state.last_update = None
+
+# Function to fetch PrizePicks props (free API)
+def fetch_prizepicks_props(sport='NFL'):
+    url = 'https://api.prizepicks.com/projections'
+    response = requests.get(url)
+    if response.status_code == 200:
+        data = response.json()['data']
+        props = []
+        for item in data:
+            if item['type'] == 'projection' and 'league' in item['relationships'] and item['relationships']['league']['data']['id'] in ['7', '8']:  # 7=NFL, 8=NCAAF
+                attr = item['attributes']
+                if 'nfl' in attr.get('league_name', '').lower() or 'ncaaf' in attr.get('league_name', '').lower():
+                    props.append({
+                        'player': attr.get('player_name', 'Unknown'),
+                        'stat': attr.get('stat_type', 'Unknown'),
+                        'line': attr.get('line_score', 0.0),
+                        'sport': 'NFL' if 'nfl' in attr['league_name'].lower() else 'NCAAF',
+                        'game_time': attr.get('start_time')
+                    })
+        return pd.DataFrame(props)
+    return pd.DataFrame()
+
+# Fetch historical stats (simplified; expand as needed)
+def fetch_historical_stats(player, sport, stat, seasons=[2024, 2023, 2022]):
+    if sport == 'NFL':
+        stats = []
+        for season in seasons:
+            url = f"https://api.sportsdata.io/v3/nfl/stats/json/PlayerSeasonStats/{season}"
+            headers = {'Ocp-Apim-Subscription-Key': SPORTS_DATA_IO_KEY}
+            resp = requests.get(url, headers=headers).json()
+            for p in resp:
+                if p['Name'].lower() == player.lower():
+                    val = p.get(stat.replace(' ', ''), 0) / max(p.get('Games', 1), 1)  # Avg per game
+                    stats.append(val)
+        avg, std = pd.Series(stats).mean(), pd.Series(stats).std()
+    else:  # NCAAF
+        stats = []
+        for year in seasons:
+            url = f"https://api.collegefootballdata.com/stats/player?year={year}&category={stat.split()[0].lower()}"
+            headers = {'Authorization': f'Bearer {CFB_DATA_KEY}'} if CFB_DATA_KEY else {}
+            resp = requests.get(url, headers=headers).json()
+            for s in resp:
+                if s['player'].lower() == player.lower():
+                    val = s.get(stat.split()[0].lower(), 0) / max(s.get('games', 1), 1)
+                    stats.append(val)
+        avg, std = pd.Series(stats).mean(), pd.Series(stats).std()
+    return avg, std if std > 0 else 1  # Avoid div0
+
+# Evaluate bet
+def evaluate_bet(avg, std, line):
+    diff = (avg - line) / std
+    prob_over = 1 - stats.norm.cdf((line - avg) / std)  # Prob over
+    ev = prob_over * 1 - (1 - prob_over)  # Simplified EV assuming even payout
+    if diff > 1:
+        category = "Best Bet"
+    elif diff > 0.5:
+        category = "Medium Risk"
+    else:
+        category = "High Risk High Reward"
+    suggestion = "Over" if avg > line else "Under"
+    return category, suggestion, ev
+
+# Fetch and categorize bets
+def update_bets_data(filter_sport=None):
+    df = fetch_prizepicks_props()
+    if filter_sport:
+        df = df[df['sport'] == filter_sport]
+    categories = {"Best Bet": [], "Medium Risk": [], "High Risk High Reward": []}
+    for _, row in df.iterrows():
+        avg, std = fetch_historical_stats(row['player'], row['sport'], row['stat'])
+        category, suggestion, ev = evaluate_bet(avg, std, row['line'])
+        bet_text = f"{row['player']} {row['stat']} {suggestion} {row['line']}"
+        categories[category].append({
+            'bet_text': bet_text, 'sport': row['sport'], 'stat': row['stat'],
+            'line': row['line'], 'suggestion': suggestion, 'ev': ev
+        })
+    st.session_state.bets_data = {k: pd.DataFrame(v) for k, v in categories.items()}
+    st.session_state.last_update = datetime.now()
+
+# Continuous update thread
+def poll_updates():
+    while True:
+        time.sleep(300)  # 5 min
+        update_bets_data()
+        st.rerun()
+
+# Real-time tracking for favorite (fetch ESPN play-by-play)
+def track_favorite(bet):
+    # Parse game_id from bet (assume fetched; in real, map player to game)
+    league = 'nfl' if bet['sport'] == 'NFL' else 'college-football'
+    game_id = 'example_game_id'  # Fetch from ESPN schedule API
+    url = f"https://sports.core.api.espn.com/v2/sports/football/leagues/{league}/events/{game_id}/plays"
+    resp = requests.get(url).json()
+    # Parse plays for player stat updates
+    current_stat = 0  # Simulate parsing
+    return f"Current {bet['stat']}: {current_stat} (Towards {bet['suggestion']} {bet['line']})"
+
+# Calculator optimizer using PuLP
+def optimize_bets(target):
+    df_all = pd.concat(st.session_state.bets_data.values(), ignore_index=True)
+    prob = LpProblem("BetOptimizer", LpMaximize)
+    bets = {i: LpVariable(f"bet_{i}", lowBound=0) for i in range(len(df_all))}  # Amount on each
+    prob += lpSum([df_all.iloc[i]['ev'] * bets[i] for i in range(len(df_all))])  # Maximize EV
+    prob += lpSum([bets[i] for i in range(len(df_all))]) <= target * 2  # Total stake limit
+    prob += lpSum([df_all.iloc[i]['ev'] * bets[i] for i in range(len(df_all))]) >= target  # Hit target profit
+    prob.solve()
+    results = [f"Put ${value(bets[i]):.2f} on {df_all.iloc[i]['bet_text']}" for i in range(len(df_all)) if value(bets[i]) > 0]
+    return results if results else ["No optimal solution found."]
+
+# UI Pages
+st.title("PropBetAnalyzer")
+
+# Hot bar navigation (bottom-like with tabs)
+pages = ["Home", "Calculator", "Bets", "Tracker"]
+page = st.selectbox("Navigate", pages, index=0)  # Easy to change: add/remove from list
+
+if page == "Home":
+    st.header("Home Snapshot")
+    st.write(f"Progress to Target: ${st.session_state.progress:.2f} / ${st.session_state.target:.2f}")
+    fig, ax = plt.subplots()
+    ax.bar(['Progress', 'Remaining'], [st.session_state.progress, st.session_state.target - st.session_state.progress])
+    st.pyplot(fig)
+    st.subheader("Best Bets Snapshot")
+    if 'Best Bet' in st.session_state.bets_data:
+        st.dataframe(st.session_state.bets_data['Best Bet'].head(5))
+    st.write(f"Last Updated: {st.session_state.last_update}")
+
+elif page == "Calculator":
+    st.header("Bet Calculator")
+    st.session_state.target = st.number_input("Target Profit Goal", min_value=0.0, value=st.session_state.target)
+    if st.button("Calculate Optimal Bets"):
+        results = optimize_bets(st.session_state.target)
+        for res in results:
+            st.write(res)
+    # Simulate progress update
+    st.session_state.progress = min(st.session_state.progress + 10, st.session_state.target)  # Dummy
+
+elif page == "Bets":
+    st.header("Bets")
+    filter_sport = st.selectbox("Filter by Sport", ["All", "NFL", "NCAAF"])
+    if st.button("Refresh Bets"):
+        update_bets_data(filter_sport if filter_sport != "All" else None)
+    categories = list(st.session_state.bets_data.keys()) + ["Favorites"]
+    selected_cat = st.selectbox("Category", categories, index=0)  # Defaults to Best Bets
+    if selected_cat == "Favorites":
+        st.dataframe(pd.DataFrame(st.session_state.favorites))
+        for fav in st.session_state.favorites:
+            st.write(track_favorite(fav))
+    else:
+        df = st.session_state.bets_data.get(selected_cat, pd.DataFrame())
+        st.dataframe(df)
+        for _, row in df.iterrows():
+            if st.button(f"Favorite: {row['bet_text']}"):
+                st.session_state.favorites.append(row.to_dict())
+
+elif page == "Tracker":
+    st.header("All-Time Bets Tracker")
+    bet_text = st.text_input("Log a Bet")
+    hit_miss = st.checkbox("Hit") and "Hit" or "Miss"
+    if st.button("Log"):
+        c.execute("INSERT INTO bets_tracker (bet_text, hit_miss) VALUES (?, ?)", (bet_text, hit_miss))
+        conn.commit()
+    tracked = pd.read_sql("SELECT * FROM bets_tracker", conn)
+    st.dataframe(tracked)
+
+# Start polling in background
+if 'poller' not in st.session_state:
+    st.session_state.poller = threading.Thread(target=poll_updates, daemon=True)
+    st.session_state.poller.start()
+
+# Initial load
+if not st.session_state.last_update:
+    update_bets_data()
